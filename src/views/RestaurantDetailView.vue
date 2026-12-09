@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { useQuery, usePowerSync, useStatus } from '@powersync/vue'
 import { useRoute, useRouter } from 'vue-router'
 import LocationPicker from '../components/LocationPicker.vue'
 import RestaurantMap from '../components/RestaurantMap.vue'
@@ -10,18 +9,33 @@ import { drivingInfo } from '../lib/mapbox/directions'
 import { CUISINE_OPTIONS } from '../lib/cuisines'
 import { REVIEW_SITE_PRESETS } from '../lib/reviewSites'
 import { uploadRestaurantPhoto } from '../lib/photoUpload'
-import type { RestaurantRecord, VisitRecord, TagRecord, ReviewLinkRecord } from '../lib/powersync/schema'
+import { db } from '../lib/data/db'
+import {
+  addReviewLink as repoAddReviewLink,
+  addTag as repoAddTag,
+  deleteRestaurant as repoDeleteRestaurant,
+  deleteReviewLink as repoDeleteReviewLink,
+  deleteTag as repoDeleteTag,
+  deleteVisit as repoDeleteVisit,
+  logVisit as repoLogVisit,
+  updateRestaurant,
+  updateReviewLink,
+  updateTag,
+  updateVisit,
+} from '../lib/data/repo'
+import { distinctTagLabels } from '../lib/data/listRows'
+import { useLive } from '../lib/data/useLive'
+import type { VisitRecord, TagRecord, ReviewLinkRecord } from '../lib/data/types'
+import { isOnline } from '../lib/sync/state'
 
 const props = defineProps<{ id: string }>()
-const powerSync = usePowerSync()
 const router = useRouter()
 const route = useRoute()
-const status = useStatus()
 
-const { data: restaurantRows } = useQuery<RestaurantRecord>(
-  `SELECT * FROM restaurants WHERE id = ?`,
-  [props.id],
-)
+const restaurantRows = useLive(async () => {
+  const row = await db.restaurants.get(props.id)
+  return row ? [row] : []
+}, [])
 const restaurant = computed(() => restaurantRows.value[0] ?? null)
 
 const googleUrl = computed(() => restaurant.value && googleMapsUrl(restaurant.value.name ?? '', restaurant.value.location_label))
@@ -35,26 +49,24 @@ const appleUrl = computed(() =>
   ),
 )
 
-const { data: visits } = useQuery<VisitRecord>(
-  `SELECT * FROM visits WHERE restaurant_id = ? ORDER BY visit_date DESC`,
-  [props.id],
-)
+const visits = useLive(async () => {
+  const rows = await db.visits.where('restaurant_id').equals(props.id).toArray()
+  return rows.sort((a, b) => (a.visit_date < b.visit_date ? 1 : a.visit_date > b.visit_date ? -1 : 0))
+}, [] as VisitRecord[])
 
-const { data: restaurantTags } = useQuery<TagRecord>(
-  `SELECT * FROM tags WHERE restaurant_id = ?`,
-  [props.id],
-)
+const restaurantTags = useLive(() => db.tags.where('restaurant_id').equals(props.id).toArray(), [] as TagRecord[])
 
 // All distinct tags across every restaurant — small table at this app's
 // scale, no pagination needed — powers the "did we already use this tag?"
 // autocomplete below, so the same idea doesn't get typed slightly
 // differently on different restaurants.
-const { data: allTagLabels } = useQuery<{ label: string }>(`SELECT DISTINCT label FROM tags ORDER BY label`)
+const allTags = useLive(() => db.tags.toArray(), [] as TagRecord[])
+const allTagLabels = computed(() => distinctTagLabels(allTags.value).map((label) => ({ label })))
 
-const { data: reviewLinks } = useQuery<ReviewLinkRecord>(
-  `SELECT * FROM review_links WHERE restaurant_id = ? ORDER BY created_at`,
-  [props.id],
-)
+const reviewLinks = useLive(async () => {
+  const rows = await db.review_links.where('restaurant_id').equals(props.id).toArray()
+  return rows.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0))
+}, [] as ReviewLinkRecord[])
 
 // Single-pin map + hand-off links — no in-app routing, just "here's where
 // it is" and a tap out to whichever maps app handles the rest. See PRD.md
@@ -138,20 +150,14 @@ const notes = ref('')
 const wouldntGoBack = ref(false)
 
 async function logVisit() {
-  const now = new Date().toISOString()
-  await powerSync.value.execute(
-    `INSERT INTO visits
-       (id, restaurant_id, visit_date, items_ordered, rating, notes, wouldnt_go_back, created_at, updated_at)
-     VALUES (uuid(), ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [props.id, visitDate.value, itemsOrdered.value, rating.value || null, notes.value, wouldntGoBack.value ? 1 : 0, now, now],
-  )
-
-  if (restaurant.value?.status === 'want_to_try') {
-    await powerSync.value.execute(`UPDATE restaurants SET status = 'been_there', updated_at = ? WHERE id = ?`, [
-      now,
-      props.id,
-    ])
-  }
+  // repoLogVisit also flips a want-to-try place to been-there.
+  await repoLogVisit(props.id, {
+    visit_date: visitDate.value,
+    items_ordered: itemsOrdered.value,
+    rating: rating.value || null,
+    notes: notes.value,
+    wouldnt_go_back: wouldntGoBack.value,
+  })
 
   itemsOrdered.value = ''
   rating.value = 0
@@ -189,27 +195,19 @@ function cancelEdit() {
 const confirmingDeleteVisitId = ref<string | null>(null)
 
 async function deleteVisit(id: string) {
-  await powerSync.value.execute(`DELETE FROM tags WHERE visit_id = ?`, [id])
-  await powerSync.value.execute(`DELETE FROM visits WHERE id = ?`, [id])
+  await repoDeleteVisit(id)
   confirmingDeleteVisitId.value = null
 }
 
 async function saveEdit() {
   if (!editingVisitId.value) return
-  await powerSync.value.execute(
-    `UPDATE visits
-     SET visit_date = ?, items_ordered = ?, rating = ?, notes = ?, wouldnt_go_back = ?, updated_at = ?
-     WHERE id = ?`,
-    [
-      editDate.value,
-      editItems.value,
-      editRating.value || null,
-      editNotes.value,
-      editWouldntGoBack.value ? 1 : 0,
-      new Date().toISOString(),
-      editingVisitId.value,
-    ],
-  )
+  await updateVisit(editingVisitId.value, {
+    visit_date: editDate.value,
+    items_ordered: editItems.value,
+    rating: editRating.value || null,
+    notes: editNotes.value,
+    wouldnt_go_back: editWouldntGoBack.value,
+  })
   editingVisitId.value = null
 }
 
@@ -236,10 +234,7 @@ async function addTag(labelOverride?: string) {
   // dropdown) — a case-insensitive match is close enough here.
   const already = restaurantTags.value.some((t) => t.label?.toLowerCase() === label.toLowerCase())
   if (!already) {
-    await powerSync.value.execute(
-      `INSERT INTO tags (id, label, restaurant_id, created_at) VALUES (uuid(), ?, ?, ?)`,
-      [label, props.id, new Date().toISOString()],
-    )
+    await repoAddTag({ label, restaurantId: props.id })
   }
   newTag.value = ''
   tagSuggestionsOpen.value = false
@@ -250,7 +245,7 @@ function onTagBlur() {
 }
 
 async function deleteTag(id: string) {
-  await powerSync.value.execute(`DELETE FROM tags WHERE id = ?`, [id])
+  await repoDeleteTag(id)
 }
 
 // --- Edit a tag in place ---
@@ -265,7 +260,7 @@ function startEditTag(tag: TagRecord) {
 async function saveTagEdit() {
   const label = editingTagLabel.value.trim()
   if (!editingTagId.value || !label) return
-  await powerSync.value.execute(`UPDATE tags SET label = ? WHERE id = ?`, [label, editingTagId.value])
+  await updateTag(editingTagId.value, { label })
   editingTagId.value = null
 }
 
@@ -341,25 +336,17 @@ const stopAutoEditWatch = watch(restaurant, (r) => {
 
 async function saveRestaurant() {
   const cuisine = editCuisineSelect.value === '__other__' ? editCuisineOther.value.trim() || null : editCuisineSelect.value || null
-  await powerSync.value.execute(
-    `UPDATE restaurants
-     SET name = ?, cuisine = ?, price_tier = ?, description = ?, location_label = ?,
-         website = ?, phone = ?, latitude = ?, longitude = ?, updated_at = ?
-     WHERE id = ?`,
-    [
-      editName.value.trim(),
-      cuisine,
-      editPriceTier.value || null,
-      editDescription.value.trim() || null,
-      editLocationLabel.value.trim() || null,
-      editWebsite.value.trim() || null,
-      editPhone.value.trim() || null,
-      editCoords.value?.latitude ?? null,
-      editCoords.value?.longitude ?? null,
-      new Date().toISOString(),
-      props.id,
-    ],
-  )
+  await updateRestaurant(props.id, {
+    name: editName.value.trim(),
+    cuisine,
+    price_tier: editPriceTier.value || null,
+    description: editDescription.value.trim() || null,
+    location_label: editLocationLabel.value.trim() || null,
+    website: editWebsite.value.trim() || null,
+    phone: editPhone.value.trim() || null,
+    latitude: editCoords.value?.latitude ?? null,
+    longitude: editCoords.value?.longitude ?? null,
+  })
   editingRestaurant.value = false
 }
 
@@ -384,10 +371,7 @@ async function addReviewLink() {
     return
   }
   newLinkError.value = null
-  await powerSync.value.execute(
-    `INSERT INTO review_links (id, restaurant_id, label, url, created_at) VALUES (uuid(), ?, ?, ?, ?)`,
-    [props.id, label, url, new Date().toISOString()],
-  )
+  await repoAddReviewLink({ restaurantId: props.id, label, url })
   newLinkLabelSelect.value = ''
   newLinkLabelOther.value = ''
   newLinkUrl.value = ''
@@ -407,7 +391,7 @@ async function saveReviewLinkEdit() {
   const label = editingLinkLabel.value.trim()
   const url = editingLinkUrl.value.trim()
   if (!editingLinkId.value || !label || !url) return
-  await powerSync.value.execute(`UPDATE review_links SET label = ?, url = ? WHERE id = ?`, [label, url, editingLinkId.value])
+  await updateReviewLink(editingLinkId.value, { label, url })
   editingLinkId.value = null
 }
 
@@ -416,14 +400,14 @@ function cancelReviewLinkEdit() {
 }
 
 async function deleteReviewLink(id: string) {
-  await powerSync.value.execute(`DELETE FROM review_links WHERE id = ?`, [id])
+  await repoDeleteReviewLink(id)
 }
 
 // --- Photo upload ---
 // Fires immediately on file selection, independent of the edit form's Save/
 // Cancel — see src/lib/photoUpload.ts. Disabled while offline: the upload
-// goes straight to Supabase Storage (PowerSync only syncs structured rows,
-// never blobs), so there's nothing to queue for later like every other
+// goes straight to Supabase Storage (the sync outbox only carries structured
+// rows, never blobs), so there's nothing to queue for later like every other
 // write in this app.
 const uploadingPhoto = ref(false)
 const photoUploadError = ref<string | null>(null)
@@ -435,7 +419,7 @@ async function onPhotoSelected(e: Event) {
   uploadingPhoto.value = true
   photoUploadError.value = null
   try {
-    await uploadRestaurantPhoto(powerSync.value, props.id, file)
+    await uploadRestaurantPhoto(props.id, file)
   } catch (err: any) {
     photoUploadError.value = err.message ?? 'Could not upload photo.'
   } finally {
@@ -446,17 +430,14 @@ async function onPhotoSelected(e: Event) {
 
 // --- Delete the restaurant ---
 // For when a lookup genuinely can't find a place we know exists and it got
-// added wrong, or just to clean up a mistake. Cascades locally (PowerSync's
-// local schema has no FK enforcement, unlike Postgres) — children deleted
-// before the parent, in upload order, so the sync queue doesn't try to
-// delete visits/tags that reference an already-gone restaurant remotely.
+// added wrong, or just to clean up a mistake. The repo function cascades
+// locally (IndexedDB has no FK enforcement, unlike Postgres) and queues the
+// deletes children-first, so the sync queue doesn't try to delete
+// visits/tags that reference an already-gone restaurant remotely.
 const confirmingDelete = ref(false)
 
 async function deleteRestaurant() {
-  await powerSync.value.execute(`DELETE FROM tags WHERE visit_id IN (SELECT id FROM visits WHERE restaurant_id = ?)`, [props.id])
-  await powerSync.value.execute(`DELETE FROM tags WHERE restaurant_id = ?`, [props.id])
-  await powerSync.value.execute(`DELETE FROM visits WHERE restaurant_id = ?`, [props.id])
-  await powerSync.value.execute(`DELETE FROM restaurants WHERE id = ?`, [props.id])
+  await repoDeleteRestaurant(props.id)
   router.push({ name: 'restaurants' })
 }
 </script>
@@ -479,12 +460,12 @@ async function deleteRestaurant() {
     <div class="mt-2 flex items-center gap-2 text-sm">
       <label
         class="cursor-pointer text-zinc-500 dark:text-zinc-300 underline decoration-dotted"
-        :class="{ 'cursor-not-allowed opacity-50': !status.connected || uploadingPhoto }"
+        :class="{ 'cursor-not-allowed opacity-50': !isOnline || uploadingPhoto }"
       >
         {{ uploadingPhoto ? 'Uploading…' : restaurant.photo_url ? 'Replace photo' : 'Add a photo' }}
-        <input type="file" accept="image/*" class="hidden" :disabled="!status.connected || uploadingPhoto" @change="onPhotoSelected" />
+        <input type="file" accept="image/*" class="hidden" :disabled="!isOnline || uploadingPhoto" @change="onPhotoSelected" />
       </label>
-      <span v-if="!status.connected" class="text-xs text-zinc-400">(needs a connection)</span>
+      <span v-if="!isOnline" class="text-xs text-zinc-400">(needs a connection)</span>
     </div>
     <p v-if="photoUploadError" class="mt-1 text-sm text-red-500">{{ photoUploadError }}</p>
 

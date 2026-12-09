@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
@@ -47,6 +47,10 @@ export default defineConfig({
   optimizeDeps: {
     // PowerSync's web SDK ships a WASM SQLite build that Vite shouldn't pre-bundle.
     exclude: ['@powersync/web'],
+  },
+  test: {
+    environment: 'node',
+    setupFiles: ['fake-indexeddb/auto'],
   },
   worker: {
     format: 'es',

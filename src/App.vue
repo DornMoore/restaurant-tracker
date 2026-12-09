@@ -1,15 +1,52 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
-import { useStatus } from '@powersync/vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from './stores/auth'
 import { useThemeStore } from './stores/theme'
-import { initPowerSync } from './lib/powersync/plugin'
+import { getCurrentSession, supabase } from './lib/auth/authService'
+import { createSupabaseRemote } from './lib/sync/remote'
+import { isOnline, startSyncLoop, stopSyncLoop, syncState } from './lib/sync/state'
+import SyncIssues from './components/SyncIssues.vue'
 
-const status = useStatus()
 const auth = useAuthStore()
 const theme = useThemeStore()
 const router = useRouter()
+
+const showIssues = ref(false)
+
+// One text per state. Order matters: offline and needs-signin win over the
+// counts, since nothing is uploading in those states.
+const statusLabel = computed(() => {
+  if (syncState.status === 'needs-signin') return 'Sign in again'
+  if (syncState.status === 'offline' || !isOnline.value) return 'Offline'
+  if (syncState.status === 'syncing') return 'Syncing…'
+  if (syncState.pending > 0) return `${syncState.pending} waiting`
+  return 'Synced'
+})
+const statusClass = computed(() => {
+  if (syncState.status === 'offline' || !isOnline.value) return 'text-zinc-400'
+  if (syncState.status === 'needs-signin') return 'text-amber-600'
+  if (statusLabel.value === 'Synced') return 'text-emerald-600'
+  return 'text-zinc-500 dark:text-zinc-300'
+})
+
+// Runs the sync loop for as long as a session exists. Covers a session
+// already present once auth is ready and one that appears later via login.
+let syncing = false
+watch(
+  () => auth.isLoggedIn,
+  (loggedIn) => {
+    if (loggedIn && !syncing) {
+      syncing = true
+      startSyncLoop(createSupabaseRemote(supabase), () => !!getCurrentSession())
+    } else if (!loggedIn && syncing) {
+      syncing = false
+      stopSyncLoop()
+      showIssues.value = false
+    }
+  },
+  { immediate: true },
+)
 
 async function onLogout() {
   await auth.logout()
@@ -19,18 +56,9 @@ async function onLogout() {
   router.push({ name: 'login' })
 }
 
-onMounted(async () => {
+onMounted(() => {
   theme.init()
   auth.listen()
-  // Starts the local DB immediately (works with zero signal) and connects
-  // the sync stream in the background — see PRD.md "Platform and
-  // architecture". Errors here are almost always "no connection right now",
-  // which is expected and not fatal to local use.
-  try {
-    await initPowerSync()
-  } catch (e) {
-    console.warn('PowerSync connect failed (will retry when online):', e)
-  }
 })
 </script>
 
@@ -51,14 +79,28 @@ onMounted(async () => {
           <button type="button" class="text-xs text-zinc-500 dark:text-zinc-300" :title="theme.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'" @click="theme.toggle()">
             {{ theme.theme === 'dark' ? '🌙' : '☀️' }}
           </button>
-          <span
-            v-if="auth.isLoggedIn"
-            class="text-xs"
-            :class="status.connected ? 'text-emerald-600' : 'text-zinc-400'"
-            :title="status.getMessage()"
-          >
-            {{ status.connected ? (status.uploading || status.downloading ? 'Syncing…' : 'Synced') : 'Offline' }}
-          </span>
+          <template v-if="auth.isLoggedIn">
+            <RouterLink
+              v-if="syncState.status === 'needs-signin'"
+              :to="{ name: 'login' }"
+              class="text-xs underline"
+              :class="statusClass"
+              :title="syncState.lastError ?? undefined"
+            >
+              {{ statusLabel }}
+            </RouterLink>
+            <span v-else class="text-xs" :class="statusClass" :title="syncState.lastError ?? undefined">
+              {{ statusLabel }}
+            </span>
+            <button
+              v-if="syncState.stuck > 0"
+              type="button"
+              class="text-xs text-red-600 underline"
+              @click="showIssues = !showIssues"
+            >
+              {{ syncState.stuck }} couldn't be saved
+            </button>
+          </template>
           <RouterLink v-if="!auth.isLoggedIn" :to="{ name: 'login' }" class="text-xs text-zinc-500 dark:text-zinc-300 underline">
             Sign in
           </RouterLink>
@@ -68,6 +110,7 @@ onMounted(async () => {
         </div>
       </div>
     </header>
+    <SyncIssues v-if="auth.isLoggedIn && showIssues" />
     <RouterView />
   </div>
 </template>

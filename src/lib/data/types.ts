@@ -59,5 +59,7 @@ export interface OutboxEntry {
   fields?: Record<string, unknown>
   state: 'pending' | 'stuck'
   error?: string
+  // Set by the sync engine: seq of the stuck root entry this one waits behind.
+  heldBy?: number
   createdAt: string
 }

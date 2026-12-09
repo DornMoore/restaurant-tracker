@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { authReady, supabaseConnector } from '../lib/powersync/plugin'
+import { authReady, getCurrentSession } from '../lib/auth/authService'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -37,10 +37,10 @@ export const router = createRouter({
 // query) while unauthenticated; there's no render-then-redirect flash to
 // exploit. `authReady` is awaited once per page load (subsequent
 // navigations resolve instantly since it's already settled) — see
-// src/lib/powersync/plugin.ts for why the timing matters on a hard reload.
+// src/lib/auth/authService.ts for why the timing matters on a hard reload.
 router.beforeEach(async (to) => {
   if (to.name === 'login') return true
   await authReady
-  if (!supabaseConnector.currentSession) return { name: 'login' }
+  if (!getCurrentSession()) return { name: 'login' }
   return true
 })

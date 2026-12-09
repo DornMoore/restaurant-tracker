@@ -89,13 +89,24 @@ onMounted(() => {
             >
               {{ statusLabel }}
             </RouterLink>
-            <span v-else class="text-xs" :class="statusClass" :title="syncState.lastError ?? undefined">
+            <button
+              v-else
+              type="button"
+              class="text-xs"
+              :class="statusClass"
+              :title="syncState.lastError ?? undefined"
+              :aria-expanded="showIssues"
+              aria-controls="sync-issues"
+              @click="showIssues = !showIssues"
+            >
               {{ statusLabel }}
-            </span>
+            </button>
             <button
               v-if="syncState.stuck > 0"
               type="button"
               class="text-xs text-red-600 underline"
+              :aria-expanded="showIssues"
+              aria-controls="sync-issues"
               @click="showIssues = !showIssues"
             >
               {{ syncState.stuck }} couldn't be saved
@@ -110,7 +121,7 @@ onMounted(() => {
         </div>
       </div>
     </header>
-    <SyncIssues v-if="auth.isLoggedIn && showIssues" />
+    <SyncIssues v-if="auth.isLoggedIn && showIssues" @close="showIssues = false" />
     <RouterView />
   </div>
 </template>

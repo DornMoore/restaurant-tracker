@@ -4,6 +4,7 @@ import { db } from '../lib/data/db'
 import { useLive } from '../lib/data/useLive'
 import { resetLocalData } from '../lib/data/reset'
 import { discardStuck, retryStuck } from '../lib/sync/engine'
+import { requestSync } from '../lib/sync/state'
 import type { OutboxEntry } from '../lib/data/types'
 
 interface IssueRow {
@@ -60,19 +61,29 @@ async function discard(seq: number) {
 // null = idle, 'confirm' = blocked, user must confirm a forced reset.
 const resetStep = ref<null | 'confirm'>(null)
 
+const emit = defineEmits<{ close: [] }>()
+
+// After a reset, recount the header and re-download the data.
+function afterReset() {
+  resetStep.value = null
+  requestSync()
+  emit('close')
+}
+
 async function reset() {
   const result = await resetLocalData()
-  resetStep.value = result === 'blocked' ? 'confirm' : null
+  if (result === 'blocked') resetStep.value = 'confirm'
+  else afterReset()
 }
 
 async function forceReset() {
   await resetLocalData({ force: true })
-  resetStep.value = null
+  afterReset()
 }
 </script>
 
 <template>
-  <section class="mx-auto max-w-2xl border-b border-zinc-200 px-4 py-3 text-sm dark:border-zinc-800">
+  <section id="sync-issues" class="mx-auto max-w-2xl border-b border-zinc-200 px-4 py-3 text-sm dark:border-zinc-800">
     <h2 class="font-medium text-zinc-900 dark:text-zinc-50">Changes that couldn't be saved</h2>
     <p v-if="issues.length === 0" class="mt-1 text-xs text-zinc-500 dark:text-zinc-300">Nothing is stuck.</p>
     <ul v-else class="mt-2 space-y-2">

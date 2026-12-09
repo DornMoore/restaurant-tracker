@@ -12,7 +12,7 @@ export const useAuthStore = defineStore('auth', {
     userEmail: (state) => state.session?.user.email ?? null,
   },
   actions: {
-    /** Call once on app start (see App.vue) — wires up to auth events. */
+    /** Call once on app start (see App.vue) â€” wires up to auth events. */
     listen() {
       this.session = getCurrentSession()
       onAuthChange((session) => {

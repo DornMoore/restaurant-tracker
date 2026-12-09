@@ -11,12 +11,30 @@ function readStoredSession(storage: Pick<Storage, 'length' | 'key' | 'getItem'>)
     if (!key || !STORAGE_KEY.test(key)) continue
     try {
       const parsed = JSON.parse(storage.getItem(key) ?? 'null')
-      if (parsed && typeof parsed === 'object' && parsed.user) return parsed as Session
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.user &&
+        typeof parsed.access_token === 'string' &&
+        typeof parsed.refresh_token === 'string'
+      ) {
+        return parsed as Session
+      }
     } catch {
       // malformed value: treat as no session
     }
   }
   return null
+}
+
+/**
+ * True for transient network failures (e.g. a dead connection while the device
+ * still reports online). A revoked or invalid token is not retryable.
+ */
+function isRetryableError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const e = error as { name?: unknown; status?: unknown }
+  return e.name === 'AuthRetryableFetchError' || e.status === 0 || error instanceof TypeError
 }
 
 /**
@@ -30,11 +48,13 @@ export async function resolveSession(
   storage: Pick<Storage, 'length' | 'key' | 'getItem'>,
   isOnline: () => boolean,
 ): Promise<Session | null> {
+  let retryable = false
   try {
-    const { data } = await getSession()
+    const { data, error } = await getSession()
     if (data.session) return data.session
+    retryable = isRetryableError(error)
   } catch {
     // fall through to the offline check
   }
-  return isOnline() ? null : readStoredSession(storage)
+  return !isOnline() || retryable ? readStoredSession(storage) : null
 }

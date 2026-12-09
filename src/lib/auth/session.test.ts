@@ -65,6 +65,41 @@ describe('resolveSession', () => {
     ).toBeNull()
   })
 
+  it('falls back to the stored session when online but the refresh failed with a retryable fetch error', async () => {
+    const retryable = async () => ({
+      data: { session: null },
+      error: { name: 'AuthRetryableFetchError', status: 0, message: 'Failed to fetch' },
+    })
+    const s = await resolveSession(
+      retryable,
+      store({ 'sb-abc-auth-token': JSON.stringify(expired) }),
+      () => true,
+    )
+    expect(s).toEqual(expired)
+  })
+
+  it('returns null when online with a non-retryable error (revoked or invalid token)', async () => {
+    const apiError = async () => ({
+      data: { session: null },
+      error: { name: 'AuthApiError', status: 400, message: 'Invalid Refresh Token' },
+    })
+    const s = await resolveSession(
+      apiError,
+      store({ 'sb-abc-auth-token': JSON.stringify(expired) }),
+      () => true,
+    )
+    expect(s).toBeNull()
+  })
+
+  it('returns null for a stored value without string tokens', async () => {
+    const s = await resolveSession(
+      failed,
+      store({ 'sb-abc-auth-token': JSON.stringify({ user: { id: 'x' } }) }),
+      () => false,
+    )
+    expect(s).toBeNull()
+  })
+
   it('ignores unrelated storage keys', async () => {
     const s = await resolveSession(failed, store({ other: JSON.stringify(expired) }), () => false)
     expect(s).toBeNull()

@@ -52,7 +52,29 @@ export function collectDependents(entries: OutboxEntry[], seedRowIds: string[]):
   return ids
 }
 
-async function send(remote: Remote, entry: OutboxEntry): Promise<RemoteError | null> {
+// Engine bookkeeping kept on outbox records (Dexie stores extra fields):
+// `heldBy` is the seq of the stuck root entry this one was held back for.
+// A root is a stuck entry that failed on its own (no heldBy).
+type Entry = OutboxEntry & { heldBy?: number }
+
+const HELD_MESSAGE = 'Waiting on another change that could not be saved'
+
+let lastError: string | null = null
+let stuckListener: (() => void) | null = null
+
+/** Message of the last temporary error that stopped a sync; null after a clean run. */
+export function getLastSyncError(): string | null {
+  return lastError
+}
+
+/** Called after retryStuck/discardStuck change the outbox (the sync loop recounts and re-syncs). */
+export function setStuckChangeListener(fn: (() => void) | null): void {
+  stuckListener = fn
+}
+
+const errorMessage = (ex: unknown) => (ex instanceof Error ? ex.message : String(ex))
+
+async function send(remote: Remote, entry: Entry): Promise<RemoteError | null> {
   try {
     switch (entry.op) {
       case 'put':
@@ -64,12 +86,44 @@ async function send(remote: Remote, entry: OutboxEntry): Promise<RemoteError | n
     }
   } catch (ex) {
     // An unexpected throw is never treated as permanent: keep the entry.
-    return { message: ex instanceof Error ? ex.message : String(ex) }
+    return { message: errorMessage(ex) }
   }
 }
 
-async function markStuck(seqs: number[], error: string): Promise<void> {
-  await db.outbox.where('seq').anyOf(seqs).modify({ state: 'stuck', error })
+/**
+ * Seqs of entries that must wait behind a stuck root. A stuck `put` means
+ * the row is not on the server, so everything built on it waits (a patch
+ * would hit zero rows and be dropped; a later retry would upload the stale
+ * create-time snapshot). A stuck `patch`/`delete` row does exist remotely,
+ * so only later entries for the same row wait, to keep field order.
+ */
+function heldBehind(all: Entry[], root: Entry): Entry[] {
+  if (root.op === 'put') {
+    const ids = collectDependents(all, [root.rowId])
+    return all.filter((e) => e.seq !== root.seq && ids.has(e.rowId))
+  }
+  return all.filter((e) => e.rowId === root.rowId && e.table === root.table && e.seq! > root.seq!)
+}
+
+function blockingRoot(all: Entry[], entry: Entry): Entry | undefined {
+  return all.find(
+    (root) =>
+      root.state === 'stuck' &&
+      root.heldBy === undefined &&
+      heldBehind(all, root).some((e) => e.seq === entry.seq),
+  )
+}
+
+async function hold(seqs: number[], root: Entry, reason: string): Promise<void> {
+  if (seqs.length === 0) return
+  await db.outbox
+    .where('seq')
+    .anyOf(seqs)
+    .modify((e: Entry) => {
+      e.state = 'stuck'
+      e.error = `${HELD_MESSAGE}: ${reason}`
+      e.heldBy = root.seq
+    })
 }
 
 // Walks pending entries in seq order, re-reading the outbox each step so an
@@ -78,21 +132,15 @@ async function markStuck(seqs: number[], error: string): Promise<void> {
 async function upload(remote: Remote): Promise<Exclude<SyncResult, 'synced'> | null> {
   let last = 0
   for (;;) {
-    const all = await db.outbox.orderBy('seq').toArray()
+    const all: Entry[] = await db.outbox.orderBy('seq').toArray()
     const entry = all.find((e) => e.seq! > last && e.state === 'pending')
     if (!entry) return null
     last = entry.seq!
 
-    // Hold back anything that builds on a stuck row: a patch sent now would
-    // hit zero remote rows and be dropped, and a retried put would then
-    // upload its stale create-time snapshot.
-    const stuck = all.filter((e) => e.state === 'stuck')
-    if (stuck.length > 0) {
-      const blocked = collectDependents(all, stuck.map((e) => e.rowId))
-      if (blocked.has(entry.rowId)) {
-        await markStuck([entry.seq!], 'Waiting on another change that could not be saved')
-        continue
-      }
+    const root = blockingRoot(all, entry)
+    if (root) {
+      await hold([entry.seq!], root, root.error ?? '')
+      continue
     }
 
     const err = await send(remote, entry)
@@ -100,17 +148,24 @@ async function upload(remote: Remote): Promise<Exclude<SyncResult, 'synced'> | n
       await db.outbox.delete(entry.seq!)
       continue
     }
-    if (!isPermanent(err)) return classifyTemporary(err)
+    if (!isPermanent(err)) {
+      lastError = err.message
+      return classifyTemporary(err)
+    }
 
-    const dependents = collectDependents(all, [entry.rowId])
-    const others = all
-      .filter((e) => e.seq !== entry.seq && e.state === 'pending' && dependents.has(e.rowId))
+    const others = heldBehind(all, entry)
+      .filter((e) => e.state === 'pending')
       .map((e) => e.seq!)
     await db.transaction('rw', db.outbox, async () => {
-      await markStuck([entry.seq!], err.message)
-      if (others.length > 0) {
-        await markStuck(others, `Waiting on another change that could not be saved: ${err.message}`)
-      }
+      await db.outbox
+        .where('seq')
+        .equals(entry.seq!)
+        .modify((e: Entry) => {
+          e.state = 'stuck'
+          e.error = err.message
+          delete e.heldBy
+        })
+      await hold(others, entry, err.message)
     })
   }
 }
@@ -124,10 +179,14 @@ async function download(remote: Remote): Promise<Exclude<SyncResult, 'synced'> |
     let res: Awaited<ReturnType<Remote['fetchAll']>>
     try {
       res = await remote.fetchAll(name)
-    } catch {
+    } catch (ex) {
+      lastError = errorMessage(ex)
       return 'retry-later'
     }
-    if (res.error) return classifyTemporary(res.error)
+    if (res.error) {
+      lastError = res.error.message
+      return classifyTemporary(res.error)
+    }
     fetched.set(name, res.rows)
   }
 
@@ -152,7 +211,9 @@ export function runSync(remote: Remote): Promise<SyncResult> {
   if (!inflight) {
     inflight = (async () => {
       try {
-        return (await upload(remote)) ?? (await download(remote)) ?? 'synced'
+        const result = (await upload(remote)) ?? (await download(remote)) ?? 'synced'
+        if (result === 'synced') lastError = null
+        return result
       } finally {
         inflight = null
       }
@@ -161,39 +222,55 @@ export function runSync(remote: Remote): Promise<SyncResult> {
   return inflight
 }
 
-async function stuckGroup(seq: number): Promise<OutboxEntry[]> {
-  const all = await db.outbox.toArray()
-  const entry = all.find((e) => e.seq === seq)
-  if (!entry) return []
-  const ids = collectDependents(all, [entry.rowId])
-  return all.filter((e) => e.seq === seq || (e.state === 'stuck' && ids.has(e.rowId)))
-}
-
-/** Put a stuck entry and its stuck dependents back in the upload queue. */
-export async function retryStuck(seq: number): Promise<void> {
-  await db.transaction('rw', db.outbox, async () => {
-    const group = await stuckGroup(seq)
-    await db.outbox
-      .where('seq')
-      .anyOf(group.map((e) => e.seq!))
-      .modify((e) => {
-        e.state = 'pending'
-        delete e.error
-      })
-  })
+const release = (e: Entry) => {
+  e.state = 'pending'
+  delete e.error
+  delete e.heldBy
 }
 
 /**
- * Drop a stuck entry and its stuck dependents. A dropped put never reached
- * the server, so its local row goes too; rows from dropped patch/delete
- * entries are restored from the server by the next download.
+ * Put a stuck entry, and the entries held back for it, back in the upload
+ * queue. Does nothing unless the entry is stuck.
+ */
+export async function retryStuck(seq: number): Promise<void> {
+  const acted = await db.transaction('rw', db.outbox, async () => {
+    const target: Entry | undefined = await db.outbox.get(seq)
+    if (target?.state !== 'stuck') return false
+    await db.outbox
+      .filter((e: Entry) => e.seq === seq || (e.state === 'stuck' && e.heldBy === seq))
+      .modify(release)
+    return true
+  })
+  if (acted) stuckListener?.()
+}
+
+/**
+ * Drop a stuck entry. Does nothing unless the entry is stuck.
+ * - A stuck `put` never reached the server: drop it, every stuck entry built
+ *   on its row, and the local rows of every dropped `put`.
+ * - A stuck `patch`/`delete`: drop only that entry and return the entries
+ *   held back for it to the queue (their rows exist remotely, so they can
+ *   still upload). The next download restores the server's version of the
+ *   row the dropped entry touched.
  */
 export async function discardStuck(seq: number): Promise<void> {
-  await db.transaction('rw', [...TABLES.map((n) => db[n]), db.outbox], async () => {
-    const group = await stuckGroup(seq)
-    await db.outbox.bulkDelete(group.map((e) => e.seq!))
-    for (const e of group) {
-      if (e.op === 'put') await table(e.table).delete(e.rowId)
+  const acted = await db.transaction('rw', [...TABLES.map((n) => db[n]), db.outbox], async () => {
+    const all: Entry[] = await db.outbox.toArray()
+    const target = all.find((e) => e.seq === seq)
+    if (target?.state !== 'stuck') return false
+
+    if (target.op === 'put') {
+      const ids = collectDependents(all, [target.rowId])
+      const drop = all.filter((e) => e.seq === seq || (e.state === 'stuck' && ids.has(e.rowId)))
+      await db.outbox.bulkDelete(drop.map((e) => e.seq!))
+      for (const e of drop) {
+        if (e.op === 'put') await table(e.table).delete(e.rowId)
+      }
+    } else {
+      await db.outbox.delete(seq)
+      await db.outbox.filter((e: Entry) => e.state === 'stuck' && e.heldBy === seq).modify(release)
     }
+    return true
   })
+  if (acted) stuckListener?.()
 }

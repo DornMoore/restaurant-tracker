@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../data/db'
 import {
   addTag,
@@ -9,11 +9,18 @@ import {
   updateVisit,
 } from '../data/repo'
 import type { OutboxEntry, TableName } from '../data/types'
-import { collectDependents, discardStuck, retryStuck, runSync } from './engine'
+import {
+  collectDependents,
+  discardStuck,
+  getLastSyncError,
+  retryStuck,
+  runSync,
+  setStuckChangeListener,
+} from './engine'
 import type { Remote, RemoteError } from './remote'
 
 type Op = 'put' | 'patch' | 'remove' | 'fetchAll'
-type Call = { op: Op; table: TableName; id?: string }
+type Call = { op: Op; table: TableName; id?: string; fields?: Record<string, unknown> }
 
 // In-memory stand-in for Supabase. put = upsert (replace by id), patch
 // updates an existing row only (like update().eq('id') matching 0 rows),
@@ -41,7 +48,7 @@ function fakeRemote() {
       return null
     },
     async patch(table, id, fields) {
-      const call = { op: 'patch' as const, table, id }
+      const call = { op: 'patch' as const, table, id, fields }
       calls.push(call)
       const err = hooks.fail?.(call)
       if (err) return err
@@ -81,6 +88,7 @@ const outbox = () => db.outbox.orderBy('seq').toArray()
 
 beforeEach(async () => {
   setWriteListener(null)
+  setStuckChangeListener(null)
   await Promise.all([
     db.restaurants.clear(),
     db.visits.clear(),
@@ -401,5 +409,135 @@ describe('retryStuck / discardStuck', () => {
     expect(await runSync(f.remote)).toBe('synced')
 
     expect((await db.restaurants.get(u))?.name).toBe('U')
+  })
+})
+
+describe('stuck patch/delete roots (fix round 1)', () => {
+  // R exists remotely; a patch to it fails permanently and goes stuck.
+  async function seedStuckPatch() {
+    const f = fakeRemote()
+    const r = await createRestaurant({ name: 'R' })
+    expect(await runSync(f.remote)).toBe('synced')
+    f.hooks.fail = (call) =>
+      call.op === 'patch' && call.id === r && call.fields?.name === 'bad'
+        ? { message: 'bad value', code: '22P02' }
+        : undefined
+    await updateRestaurant(r, { name: 'bad' })
+    expect(await runSync(f.remote)).toBe('synced')
+    const [root] = await outbox()
+    expect(root.state).toBe('stuck')
+    return { f, r, rootSeq: root.seq! }
+  }
+
+  it('does not hold back a visit logged on a row whose stuck root is a patch', async () => {
+    const { f, r, rootSeq } = await seedStuckPatch()
+
+    const v = await logVisit(r, visitInput)
+    const t = await addTag({ label: 'spicy', visitId: v })
+    expect(await runSync(f.remote)).toBe('synced')
+
+    expect(f.tables.visits.has(v)).toBe(true)
+    expect(f.tables.tags.has(t)).toBe(true)
+    // Only the root and the later same-row status patch remain.
+    const left = await outbox()
+    expect(left.map((e) => [e.seq === rootSeq, e.table, e.op, e.state])).toEqual([
+      [true, 'restaurants', 'patch', 'stuck'],
+      [false, 'restaurants', 'patch', 'stuck'],
+    ])
+  })
+
+  it('discarding a stuck patch keeps held-back work and uploads it next sync', async () => {
+    const { f, r, rootSeq } = await seedStuckPatch()
+    const v = await logVisit(r, visitInput)
+    await runSync(f.remote)
+
+    await discardStuck(rootSeq)
+
+    const left = await outbox()
+    expect(left.map((e) => [e.op, e.state, e.error])).toEqual([['patch', 'pending', undefined]])
+    expect(await db.visits.get(v)).toBeDefined()
+
+    expect(await runSync(f.remote)).toBe('synced')
+    expect(await outbox()).toEqual([])
+    expect(await db.visits.get(v)).toBeDefined()
+    expect(f.tables.visits.has(v)).toBe(true)
+    expect(f.tables.restaurants.get(r)?.status).toBe('been_there')
+    expect((await db.restaurants.get(r))?.name).toBe('R')
+  })
+
+  it('discarding a stuck patch keeps a corrective edit to the same row', async () => {
+    const { f, r, rootSeq } = await seedStuckPatch()
+    await updateRestaurant(r, { name: 'Fixed' })
+    await runSync(f.remote)
+    expect((await outbox()).map((e) => e.state)).toEqual(['stuck', 'stuck'])
+
+    await discardStuck(rootSeq)
+    expect(await runSync(f.remote)).toBe('synced')
+
+    expect(f.tables.restaurants.get(r)?.name).toBe('Fixed')
+    expect((await db.restaurants.get(r))?.name).toBe('Fixed')
+  })
+
+  it('retryStuck on a patch root resets it and the entries it held back', async () => {
+    const { f, r, rootSeq } = await seedStuckPatch()
+    await updateRestaurant(r, { name: 'Fixed' })
+    await runSync(f.remote)
+    f.hooks.fail = undefined
+
+    await retryStuck(rootSeq)
+    expect((await outbox()).map((e) => e.state)).toEqual(['pending', 'pending'])
+    expect(await runSync(f.remote)).toBe('synced')
+    expect(f.tables.restaurants.get(r)?.name).toBe('Fixed')
+  })
+})
+
+describe('retry/discard guards and notifications', () => {
+  it('discardStuck and retryStuck do nothing to a pending entry', async () => {
+    const r = await createRestaurant({ name: 'R' })
+    const [entry] = await outbox()
+
+    await discardStuck(entry.seq!)
+    await retryStuck(entry.seq!)
+
+    expect((await outbox()).map((e) => [e.rowId, e.state])).toEqual([[r, 'pending']])
+    expect(await db.restaurants.get(r)).toBeDefined()
+  })
+
+  it('notifies the stuck-change listener after retry and discard', async () => {
+    const f = fakeRemote()
+    await createRestaurant({ name: 'R' })
+    f.hooks.fail = (call) => (call.op === 'put' ? { message: 'nope', code: '42501' } : undefined)
+    await runSync(f.remote)
+    const [entry] = await outbox()
+    const listener = vi.fn()
+    setStuckChangeListener(listener)
+
+    await retryStuck(entry.seq!)
+    expect(listener).toHaveBeenCalledTimes(1)
+    await runSync(f.remote)
+    await discardStuck(entry.seq!)
+    expect(listener).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('getLastSyncError', () => {
+  it('keeps the message of a temporary error, including a thrown call, and clears on success', async () => {
+    const f = fakeRemote()
+    await createRestaurant({ name: 'R' })
+    f.hooks.fail = () => ({ message: 'server error', status: 500 })
+    expect(await runSync(f.remote)).toBe('retry-later')
+    expect(getLastSyncError()).toBe('server error')
+
+    f.hooks.fail = undefined
+    const put = f.remote.put
+    f.remote.put = async () => {
+      throw new Error('kaboom')
+    }
+    expect(await runSync(f.remote)).toBe('retry-later')
+    expect(getLastSyncError()).toBe('kaboom')
+
+    f.remote.put = put
+    expect(await runSync(f.remote)).toBe('synced')
+    expect(getLastSyncError()).toBeNull()
   })
 })

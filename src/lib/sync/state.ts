@@ -1,7 +1,7 @@
 import { reactive, ref } from 'vue'
 import { db } from '../data/db'
 import { setWriteListener } from '../data/repo'
-import { runSync, type SyncResult } from './engine'
+import { getLastSyncError, runSync, setStuckChangeListener, type SyncResult } from './engine'
 import type { Remote } from './remote'
 
 // Drives runSync: at start, when the browser comes back online, when the tab
@@ -14,7 +14,26 @@ export const syncState = reactive({
   status: 'idle' as SyncStatus,
   pending: 0,
   stuck: 0,
+  // Why the last sync stopped (temporary error or unexpected exception);
+  // null after a clean sync.
+  lastError: null as string | null,
 })
+
+let lastWarned: string | null = null
+
+function recordError(message: string | null): void {
+  syncState.lastError = message
+  if (message === null) {
+    lastWarned = null
+    return
+  }
+  if (message !== lastWarned) {
+    lastWarned = message
+    console.warn(`Sync: ${message}`)
+  }
+}
+
+const messageOf = (ex: unknown) => (ex instanceof Error ? ex.message : String(ex))
 
 const browserOnline = () => typeof navigator === 'undefined' || navigator.onLine !== false
 
@@ -45,13 +64,18 @@ type Loop = {
 
 let loop: Loop | null = null
 
+// Never rejects: a failure is recorded, not thrown.
 async function refreshCounts(): Promise<void> {
-  const [pending, stuck] = await Promise.all([
-    db.outbox.where('state').equals('pending').count(),
-    db.outbox.where('state').equals('stuck').count(),
-  ])
-  syncState.pending = pending
-  syncState.stuck = stuck
+  try {
+    const [pending, stuck] = await Promise.all([
+      db.outbox.where('state').equals('pending').count(),
+      db.outbox.where('state').equals('stuck').count(),
+    ])
+    syncState.pending = pending
+    syncState.stuck = stuck
+  } catch (ex) {
+    recordError(`Could not count queued changes: ${messageOf(ex)}`)
+  }
 }
 
 async function syncNow(): Promise<void> {
@@ -78,10 +102,14 @@ async function syncNow(): Promise<void> {
       }
       syncState.status = 'syncing'
       const result = await runSync(current.remote)
-      if (loop === current) syncState.status = STATUS_FOR[result]
+      if (loop === current) {
+        syncState.status = STATUS_FOR[result]
+        recordError(result === 'synced' ? null : getLastSyncError())
+      }
     } while (current.rerun && loop === current)
-  } catch {
+  } catch (ex) {
     if (loop === current) syncState.status = 'idle'
+    recordError(messageOf(ex))
   } finally {
     current.running = false
     await refreshCounts()
@@ -131,6 +159,14 @@ export function startSyncLoop(remote: Remote, isSignedIn: () => boolean): void {
     requestSync()
   })
   cleanup.push(() => setWriteListener(null))
+
+  // retryStuck/discardStuck (called from the UI) change the outbox: recount
+  // and sync soon so released entries upload.
+  setStuckChangeListener(() => {
+    void refreshCounts()
+    requestSync()
+  })
+  cleanup.push(() => setStuckChangeListener(null))
 
   loop = {
     remote,

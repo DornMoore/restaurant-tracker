@@ -9,6 +9,9 @@ import {
   logVisit,
   setWriteListener,
   updateRestaurant,
+  updateReviewLink,
+  updateTag,
+  updateVisit,
 } from './repo'
 
 const visitInput = {
@@ -59,6 +62,66 @@ describe('updateRestaurant', () => {
     expect(Object.keys(entries[1].fields!).sort()).toEqual(['phone', 'updated_at'])
     expect(entries[1].fields!.phone).toBe('1')
     expect((await db.restaurants.get(id))?.phone).toBe('1')
+  })
+
+  it('patches only the fields whose value differs from the local row', async () => {
+    const id = await createRestaurant({ name: 'A', phone: '1', cuisine: 'Thai' })
+    await db.outbox.clear()
+    await updateRestaurant(id, { name: 'A', phone: '2', cuisine: 'Thai' })
+    const entries = await outbox()
+    expect(entries).toHaveLength(1)
+    expect(Object.keys(entries[0].fields!).sort()).toEqual(['phone', 'updated_at'])
+    expect(entries[0].fields!.phone).toBe('2')
+  })
+
+  it('is a complete no-op when nothing changed', async () => {
+    const id = await createRestaurant({ name: 'A', phone: '1', latitude: null })
+    await db.outbox.clear()
+    const before = await db.restaurants.get(id)
+    const fn = vi.fn()
+    setWriteListener(fn)
+    await updateRestaurant(id, { name: 'A', phone: '1', latitude: null })
+    expect(await outbox()).toEqual([])
+    expect(fn).not.toHaveBeenCalled()
+    expect((await db.restaurants.get(id))?.updated_at).toBe(before!.updated_at)
+  })
+})
+
+describe('updateVisit / updateTag / updateReviewLink diff', () => {
+  it('updateVisit patches only changed fields plus updated_at', async () => {
+    const rid = await createRestaurant({ name: 'A', status: 'been_there' })
+    const vid = await logVisit(rid, visitInput)
+    await db.outbox.clear()
+    await updateVisit(vid, { ...visitInput, rating: 5 })
+    const entries = await outbox()
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ op: 'patch', table: 'visits', rowId: vid })
+    expect(Object.keys(entries[0].fields!).sort()).toEqual(['rating', 'updated_at'])
+    expect((await db.visits.get(vid))?.rating).toBe(5)
+  })
+
+  it('updateVisit with identical values enqueues nothing', async () => {
+    const rid = await createRestaurant({ name: 'A', status: 'been_there' })
+    const vid = await logVisit(rid, visitInput)
+    await db.outbox.clear()
+    const fn = vi.fn()
+    setWriteListener(fn)
+    await updateVisit(vid, { ...visitInput })
+    expect(await outbox()).toEqual([])
+    expect(fn).not.toHaveBeenCalled()
+  })
+
+  it('updateTag and updateReviewLink skip unchanged values', async () => {
+    const rid = await createRestaurant({ name: 'A' })
+    const tag = await addTag({ label: 'spicy', restaurantId: rid })
+    const link = await addReviewLink({ restaurantId: rid, label: 'Yelp', url: 'https://y' })
+    await db.outbox.clear()
+    await updateTag(tag, { label: 'spicy' })
+    await updateReviewLink(link, { label: 'Yelp', url: 'https://y2' })
+    const entries = await outbox()
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ op: 'patch', table: 'review_links', rowId: link })
+    expect(entries[0].fields).toEqual({ url: 'https://y2' })
   })
 })
 

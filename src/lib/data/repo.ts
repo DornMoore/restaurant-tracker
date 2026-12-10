@@ -1,3 +1,4 @@
+import type { Table } from 'dexie'
 import { db } from './db'
 import type {
   OutboxEntry,
@@ -35,6 +36,38 @@ async function write<T>(
   const result = await db.transaction('rw', [...tables.map((t) => db[t]), db.outbox], fn)
   writeListener?.()
   return result
+}
+
+/**
+ * Field-level edit: inside one transaction, compare each supplied field with
+ * the current local row and write and queue only the ones that differ, so a
+ * form save never re-sends unchanged fields over another device's edit to
+ * them. `stamp` adds updated_at (restaurants and visits have one). Nothing
+ * changed, or the row no longer exists locally: no write, no outbox entry,
+ * no listener call.
+ */
+async function updateRow(
+  name: 'restaurants' | 'visits' | 'tags' | 'review_links',
+  id: string,
+  fields: Record<string, unknown>,
+  stamp: boolean,
+): Promise<void> {
+  const table = db[name] as unknown as Table<Record<string, unknown>, string>
+  const changed = await db.transaction('rw', [table, db.outbox], async () => {
+    const current = await table.get(id)
+    if (!current) return false
+    const changes: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(fields)) {
+      if (key === 'updated_at' || value === undefined) continue
+      if (current[key] !== value) changes[key] = value
+    }
+    if (Object.keys(changes).length === 0) return false
+    if (stamp) changes.updated_at = now()
+    await table.update(id, changes)
+    await patch(name, id, changes)
+    return true
+  })
+  if (changed) writeListener?.()
 }
 
 const put = (table: TableName, row: { id: string }) =>
@@ -75,11 +108,7 @@ export async function updateRestaurant(
   id: string,
   fields: Partial<Omit<RestaurantRecord, 'id' | 'created_at'>>,
 ): Promise<void> {
-  const changes = { ...fields, updated_at: now() }
-  await write(['restaurants'], async () => {
-    await db.restaurants.update(id, changes)
-    await patch('restaurants', id, changes)
-  })
+  await updateRow('restaurants', id, fields, true)
 }
 
 export async function deleteRestaurant(id: string): Promise<void> {
@@ -146,11 +175,7 @@ export async function updateVisit(
   id: string,
   fields: Partial<Omit<VisitRecord, 'id' | 'created_at' | 'restaurant_id'>>,
 ): Promise<void> {
-  const changes = { ...fields, updated_at: now() }
-  await write(['visits'], async () => {
-    await db.visits.update(id, changes)
-    await patch('visits', id, changes)
-  })
+  await updateRow('visits', id, fields, true)
 }
 
 export async function deleteVisit(id: string): Promise<void> {
@@ -185,11 +210,7 @@ export async function addTag(input: {
 }
 
 export async function updateTag(id: string, fields: { label: string }): Promise<void> {
-  const changes = { label: fields.label }
-  await write(['tags'], async () => {
-    await db.tags.update(id, changes)
-    await patch('tags', id, changes)
-  })
+  await updateRow('tags', id, { label: fields.label }, false)
 }
 
 export async function deleteTag(id: string): Promise<void> {
@@ -222,11 +243,7 @@ export async function updateReviewLink(
   id: string,
   fields: { label: string; url: string },
 ): Promise<void> {
-  const changes = { label: fields.label, url: fields.url }
-  await write(['review_links'], async () => {
-    await db.review_links.update(id, changes)
-    await patch('review_links', id, changes)
-  })
+  await updateRow('review_links', id, { label: fields.label, url: fields.url }, false)
 }
 
 export async function deleteReviewLink(id: string): Promise<void> {

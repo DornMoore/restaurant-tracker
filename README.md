@@ -120,15 +120,14 @@ model changes.
 
 ## Known gaps (fine for now, worth knowing about)
 
-- **PWA icons are placeholders.** `vite.config.ts` currently points the
-  manifest at `favicon.svg`; add real 192/512 PNGs and an
-  `apple-touch-icon` before the home-screen icon matters for real (iOS
-  ignores manifest icons and needs its own `<link rel="apple-touch-icon">`).
-- **No route guard, by design.** The app works fully before anyone signs
-  in (local writes don't need a session — see PRD.md "Platform and
-  architecture"), so signing in is a "Sign in" link in the nav (top-right),
-  not a wall you have to get through first. Signing in is what makes
-  cross-device sync reachable, not what makes the app usable.
+- **PWA icons.** The manifest in `vite.config.ts` lists `favicon.svg`
+  plus `public/icons/icon-192.png` and `icon-512.png`, and `index.html`
+  links `public/apple-touch-icon.png` for iOS (which ignores manifest
+  icons). Replace those files to change the home-screen icon.
+- **Sign-in is required.** The router guard in `src/router/index.ts` sends
+  every route except `/login` to the login page until a session exists.
+  Signing out keeps the local data and the upload queue on the device;
+  queued changes upload after the next sign-in.
 - **Tags UI is minimal.** Restaurant-level tags can be added from the
   detail page; visit-level tags aren't wired into the visit form yet.
 - **`LogVisitPicker`'s dropdown has no keyboard arrow-key navigation** (tap

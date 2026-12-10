@@ -14,16 +14,26 @@ const TABLES: TableName[] = ['restaurants', 'visits', 'tags', 'review_links']
 
 // Postgres classes that never succeed on retry: 22 data exception,
 // 23 integrity constraint (FK, unique, not null), 42 syntax / access rule
-// (RLS, undefined column, type mismatch). They need a code or data fix.
+// (undefined column, type mismatch). They need a code or data fix.
+// 42501 (insufficient privilege) is the exception, see needsSignin.
 const PERMANENT_CODES = [/^22...$/, /^23...$/, /^42...$/]
 
 function isPermanent(err: RemoteError): boolean {
   return typeof err.code === 'string' && PERMANENT_CODES.some((re) => re.test(err.code!))
 }
 
+// The tables grant everything to `authenticated` with RLS `using (true)` and
+// nothing to `anon` (migration 0004), so 42501 only means the request went
+// out without a user session (e.g. after sign-out supabase-js falls back to
+// the anon key). Checked before isPermanent: signing in again fixes it, so
+// the entries must stay pending, not go stuck.
+function needsSignin(err: RemoteError): boolean {
+  return err.status === 401 || err.status === 403 || err.code === '42501'
+}
+
 function classifyTemporary(err: RemoteError): Exclude<SyncResult, 'synced'> {
   if (err.network) return 'offline'
-  if (err.status === 401 || err.status === 403) return 'needs-signin'
+  if (needsSignin(err)) return 'needs-signin'
   return 'retry-later'
 }
 
@@ -128,10 +138,15 @@ async function hold(seqs: number[], root: Entry, reason: string): Promise<void> 
 
 // Walks pending entries in seq order, re-reading the outbox each step so an
 // entry marked stuck (or added) mid-run is seen. Returns null when the
-// upload finished without a temporary error.
-async function upload(remote: Remote): Promise<Exclude<SyncResult, 'synced'> | null> {
+// upload finished without a temporary error. Checks shouldContinue before
+// each entry, so a stop or sign-out leaves the rest pending.
+async function upload(
+  remote: Remote,
+  shouldContinue: () => boolean,
+): Promise<Exclude<SyncResult, 'synced'> | null> {
   let last = 0
   for (;;) {
+    if (!shouldContinue()) return STOPPED
     const all: Entry[] = await db.outbox.orderBy('seq').toArray()
     const entry = all.find((e) => e.seq! > last && e.state === 'pending')
     if (!entry) return null
@@ -148,7 +163,7 @@ async function upload(remote: Remote): Promise<Exclude<SyncResult, 'synced'> | n
       await db.outbox.delete(entry.seq!)
       continue
     }
-    if (!isPermanent(err)) {
+    if (needsSignin(err) || !isPermanent(err)) {
       lastError = err.message
       return classifyTemporary(err)
     }
@@ -204,20 +219,49 @@ async function download(remote: Remote): Promise<Exclude<SyncResult, 'synced'> |
   return null
 }
 
-let inflight: Promise<SyncResult> | null = null
+// What a run that was told to stop returns. The outbox still holds the
+// entries it did not send; the caller that stopped it ignores the result.
+const STOPPED = 'retry-later' as const
 
-/** Upload then download. A call while a run is in progress joins that run. */
-export function runSync(remote: Remote): Promise<SyncResult> {
+export type RunSyncOptions = {
+  /** Checked before each upload entry and before the download; false stops the run. */
+  shouldContinue?: () => boolean
+}
+
+const always = () => true
+
+let inflight: Promise<SyncResult> | null = null
+let inflightShouldContinue: (() => boolean) | undefined
+
+/**
+ * Upload then download. A call while a run with the same shouldContinue is
+ * in progress joins that run. A call with a different one (a new sync loop
+ * after sign-out and sign-in) waits for the old run to end, then starts its
+ * own, so it never reports a result the old loop's stop produced.
+ */
+export async function runSync(remote: Remote, opts: RunSyncOptions = {}): Promise<SyncResult> {
+  const shouldContinue = opts.shouldContinue
+  while (inflight && inflightShouldContinue !== shouldContinue) {
+    await inflight.catch(() => undefined)
+  }
   if (!inflight) {
-    inflight = (async () => {
+    const go = shouldContinue ?? always
+    inflightShouldContinue = shouldContinue
+    let run: Promise<SyncResult> | undefined = undefined
+    run = (async () => {
       try {
-        const result = (await upload(remote)) ?? (await download(remote)) ?? 'synced'
+        const result =
+          (await upload(remote, go)) ?? (go() ? await download(remote) : STOPPED) ?? 'synced'
         if (result === 'synced') lastError = null
         return result
       } finally {
-        inflight = null
+        if (inflight === run) {
+          inflight = null
+          inflightShouldContinue = undefined
+        }
       }
     })()
+    inflight = run
   }
   return inflight
 }

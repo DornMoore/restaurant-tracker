@@ -32,13 +32,24 @@ const statusClass = computed(() => {
 
 // Runs the sync loop for as long as a session exists. Covers a session
 // already present once auth is ready and one that appears later via login.
+// The loop also asks the Supabase client for a live session before each
+// sync, so nothing is sent with the anon key (see lib/sync/state.ts).
+async function hasLiveSession(): Promise<boolean> {
+  try {
+    const { data } = await supabase.auth.getSession()
+    return !!data.session
+  } catch {
+    return false
+  }
+}
+
 let syncing = false
 watch(
   () => auth.isLoggedIn,
   (loggedIn) => {
     if (loggedIn && !syncing) {
       syncing = true
-      startSyncLoop(createSupabaseRemote(supabase), () => !!getCurrentSession())
+      startSyncLoop(createSupabaseRemote(supabase), () => !!getCurrentSession(), hasLiveSession)
     } else if (!loggedIn && syncing) {
       syncing = false
       stopSyncLoop()

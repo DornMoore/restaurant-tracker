@@ -506,7 +506,7 @@ describe('retry/discard guards and notifications', () => {
   it('notifies the stuck-change listener after retry and discard', async () => {
     const f = fakeRemote()
     await createRestaurant({ name: 'R' })
-    f.hooks.fail = (call) => (call.op === 'put' ? { message: 'nope', code: '42501' } : undefined)
+    f.hooks.fail = (call) => (call.op === 'put' ? { message: 'nope', code: '23503' } : undefined)
     await runSync(f.remote)
     const [entry] = await outbox()
     const listener = vi.fn()
@@ -517,6 +517,89 @@ describe('retry/discard guards and notifications', () => {
     await runSync(f.remote)
     await discardStuck(entry.seq!)
     expect(listener).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('sign-in errors and stopping mid-upload (final fix I1)', () => {
+  it.each([
+    [{ message: 'permission denied for table restaurants', code: '42501', status: 401 }],
+    [{ message: 'permission denied for table restaurants', code: '42501' }],
+    [{ message: 'JWT expired', code: 'PGRST301', status: 401 }],
+  ] as const)('%o yields needs-signin and marks nothing stuck', async (error) => {
+    const f = fakeRemote()
+    const a = await createRestaurant({ name: 'A' })
+    const v = await logVisit(a, visitInput)
+    f.hooks.fail = (call) => (call.op === 'fetchAll' ? undefined : { ...error })
+
+    expect(await runSync(f.remote)).toBe('needs-signin')
+
+    const left = await outbox()
+    expect(left.map((e) => e.state)).toEqual(['pending', 'pending', 'pending'])
+    expect(left.map((e) => e.rowId)).toEqual([a, v, a])
+    expect(f.calls.filter((c) => c.op !== 'fetchAll')).toHaveLength(1)
+  })
+
+  it('a 42501 on download also yields needs-signin', async () => {
+    const f = fakeRemote()
+    f.hooks.fail = (call) => (call.op === 'fetchAll' ? { message: 'denied', code: '42501', status: 401 } : undefined)
+    expect(await runSync(f.remote)).toBe('needs-signin')
+  })
+
+  it('a genuine 23503 is still permanent and goes stuck', async () => {
+    const f = fakeRemote()
+    await createRestaurant({ name: 'A' })
+    f.hooks.fail = (call) => (call.op === 'put' ? { message: 'fk', code: '23503', status: 409 } : undefined)
+
+    expect(await runSync(f.remote)).toBe('synced')
+    expect((await outbox()).map((e) => e.state)).toEqual(['stuck'])
+  })
+
+  it('stops between entries once shouldContinue is false, leaving the rest pending', async () => {
+    const f = fakeRemote()
+    const a = await createRestaurant({ name: 'A' })
+    const b = await createRestaurant({ name: 'B' })
+    const c = await createRestaurant({ name: 'C' })
+    let go = true
+    const put = f.remote.put
+    f.remote.put = async (table, row) => {
+      const res = await put(table, row)
+      go = false // signed out while the first request was in flight
+      return res
+    }
+
+    const result = await runSync(f.remote, { shouldContinue: () => go })
+
+    expect(result).not.toBe('synced')
+    expect(f.tables.restaurants.has(a)).toBe(true)
+    const left = await outbox()
+    expect(left.map((e) => [e.rowId, e.state])).toEqual([
+      [b, 'pending'],
+      [c, 'pending'],
+    ])
+    expect(f.calls.some((call) => call.op === 'fetchAll')).toBe(false)
+  })
+
+  it('a run with a different shouldContinue does not join a run that is stopping', async () => {
+    const f = fakeRemote()
+    await createRestaurant({ name: 'A' })
+    await createRestaurant({ name: 'B' })
+    let oldGo = true
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const put = f.remote.put
+    f.remote.put = async (table, row) => {
+      await gate
+      return put(table, row)
+    }
+
+    const old = runSync(f.remote, { shouldContinue: () => oldGo })
+    oldGo = false
+    const fresh = runSync(f.remote, { shouldContinue: () => true })
+    release()
+
+    expect(await old).not.toBe('synced')
+    expect(await fresh).toBe('synced')
+    expect(await outbox()).toEqual([])
   })
 })
 

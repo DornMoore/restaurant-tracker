@@ -155,3 +155,87 @@ describe('sync loop errors (fix round 1)', () => {
     await vi.waitFor(() => expect(syncState.stuck).toBe(0))
   })
 })
+
+describe('sign-out and live session (final fix I1)', () => {
+  it('signing out mid-upload leaves the remaining entries pending, not stuck', async () => {
+    let signedIn = true
+    const f = countingRemote()
+    const puts: string[] = []
+    f.remote.put = async (_t, row) => {
+      puts.push(row.id as string)
+      // Sign-out lands while this request is in flight; supabase-js now
+      // answers with the anon key, which has no grants.
+      signedIn = false
+      stopSyncLoop()
+      return { message: 'permission denied', code: '42501', status: 401 }
+    }
+    await createRestaurant({ name: 'A' })
+    await createRestaurant({ name: 'B' })
+    await createRestaurant({ name: 'C' })
+
+    startSyncLoop(f.remote, () => signedIn)
+    await vi.waitFor(() => expect(puts).toHaveLength(1))
+    await vi.advanceTimersByTimeAsync(61_000)
+
+    const left = await db.outbox.orderBy('seq').toArray()
+    expect(left.map((e) => e.state)).toEqual(['pending', 'pending', 'pending'])
+    expect(puts).toHaveLength(1)
+    expect(f.fetches()).toBe(0)
+  })
+
+  it('stopping the loop mid-upload stops before the next entry', async () => {
+    const f = countingRemote()
+    const puts: string[] = []
+    f.remote.put = async (_t, row) => {
+      puts.push(row.id as string)
+      stopSyncLoop()
+      return null
+    }
+    const a = await createRestaurant({ name: 'A' })
+    await createRestaurant({ name: 'B' })
+
+    startSyncLoop(f.remote, () => true)
+    await vi.waitFor(() => expect(puts).toEqual([a]))
+    await vi.advanceTimersByTimeAsync(61_000)
+
+    const left = await db.outbox.orderBy('seq').toArray()
+    expect(left.map((e) => e.state)).toEqual(['pending'])
+    expect(puts).toEqual([a])
+  })
+
+  it('sends no request and shows needs-signin when there is no live session', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const f = countingRemote()
+    const put = vi.fn(f.remote.put)
+    f.remote.put = put
+    await createRestaurant({ name: 'A' })
+
+    startSyncLoop(f.remote, () => true, async () => false)
+    await vi.waitFor(() => expect(syncState.status).toBe('needs-signin'))
+    requestSync()
+    await vi.advanceTimersByTimeAsync(61_000)
+
+    expect(put).not.toHaveBeenCalled()
+    expect(f.fetches()).toBe(0)
+    expect(syncState.pending).toBe(1)
+  })
+
+  it('an error from a stopped loop does not overwrite the current loop state', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let fail!: (ex: Error) => void
+    const stale = new Promise<boolean>((_res, rej) => (fail = rej))
+    startSyncLoop(countingRemote().remote, () => true, () => stale)
+    stopSyncLoop()
+
+    const f = countingRemote()
+    startSyncLoop(f.remote, () => true)
+    await vi.waitFor(() => expect(syncState.status).toBe('synced'))
+
+    fail(new Error('stale boom'))
+    await vi.advanceTimersByTimeAsync(10)
+    await Promise.resolve()
+
+    expect(syncState.lastError).toBeNull()
+    expect(syncState.status).toBe('synced')
+  })
+})

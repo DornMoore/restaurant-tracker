@@ -55,6 +55,7 @@ const STATUS_FOR: Record<SyncResult, SyncStatus> = {
 type Loop = {
   remote: Remote
   isSignedIn: () => boolean
+  hasLiveSession: () => Promise<boolean>
   interval: ReturnType<typeof setInterval>
   debounce: ReturnType<typeof setTimeout> | null
   running: boolean
@@ -100,16 +101,31 @@ async function syncNow(): Promise<void> {
         syncState.status = 'idle'
         break
       }
+      // The app may still hold the offline-fallback session while the
+      // Supabase client has none; a request then goes out with the anon
+      // key. Ask the client itself, and send nothing without a session.
+      const live = await current.hasLiveSession()
+      if (loop !== current) break
+      if (!live) {
+        syncState.status = 'needs-signin'
+        recordError('Not signed in to the server')
+        break
+      }
       syncState.status = 'syncing'
-      const result = await runSync(current.remote)
+      const result = await runSync(current.remote, {
+        shouldContinue: () => loop === current && current.isSignedIn(),
+      })
       if (loop === current) {
         syncState.status = STATUS_FOR[result]
         recordError(result === 'synced' ? null : getLastSyncError())
       }
     } while (current.rerun && loop === current)
   } catch (ex) {
-    if (loop === current) syncState.status = 'idle'
-    recordError(messageOf(ex))
+    // A run from a stopped loop must not overwrite the current loop's state.
+    if (loop === current) {
+      syncState.status = 'idle'
+      recordError(messageOf(ex))
+    }
   } finally {
     current.running = false
     await refreshCounts()
@@ -126,7 +142,16 @@ export function requestSync(): void {
   }, DEBOUNCE_MS)
 }
 
-export function startSyncLoop(remote: Remote, isSignedIn: () => boolean): void {
+/**
+ * `hasLiveSession` asks the Supabase client whether it holds a session
+ * (App.vue wraps supabase.auth.getSession()); injected so tests need no
+ * network. Defaults to always true.
+ */
+export function startSyncLoop(
+  remote: Remote,
+  isSignedIn: () => boolean,
+  hasLiveSession: () => Promise<boolean> = async () => true,
+): void {
   stopSyncLoop()
   const cleanup: (() => void)[] = []
 
@@ -171,6 +196,7 @@ export function startSyncLoop(remote: Remote, isSignedIn: () => boolean): void {
   loop = {
     remote,
     isSignedIn,
+    hasLiveSession,
     interval: setInterval(() => void syncNow(), INTERVAL_MS),
     debounce: null,
     running: false,

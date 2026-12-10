@@ -109,6 +109,9 @@ model changes.
   visits, tags, review links). It runs on start, when the connection
   returns, when the tab is shown, after edits, and every minute.
 - Edits are field-level, and the last upload wins.
+- `visits.wouldnt_go_back` is a 0/1 `smallint` in Postgres (migration
+  0003) but a boolean in the app; `src/lib/sync/remote.ts` converts it on
+  upload and download.
 - Changes Supabase rejects are kept, not dropped, and appear under
   "N couldn't be saved" with Retry and Discard actions.
 - Photos need a connection to upload.

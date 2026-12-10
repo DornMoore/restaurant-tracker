@@ -43,12 +43,31 @@ async function call(run: () => PromiseLike<PgResult>): Promise<RemoteError | nul
   }
 }
 
+// visits.wouldnt_go_back is a smallint (0/1, default 0) in Postgres, not a
+// boolean: migration 0003 changed it for PowerSync, whose SQLite store had
+// no boolean type. PostgREST rejects a JSON true/false for a smallint column
+// (22P02), which would leave every visit upload stuck. The local store keeps
+// a real boolean, so convert here, at the wire: boolean -> 0/1 on every
+// upload (put rows and patch fields), number -> boolean on download.
+// Returns copies; outbox entries and fetched rows are never mutated.
+const SMALLINT_FLAG = 'wouldnt_go_back'
+
+function toWire(table: TableName, fields: Record<string, unknown>): Record<string, unknown> {
+  if (table !== 'visits' || typeof fields[SMALLINT_FLAG] !== 'boolean') return fields
+  return { ...fields, [SMALLINT_FLAG]: fields[SMALLINT_FLAG] ? 1 : 0 }
+}
+
+function fromWire(table: TableName, row: Record<string, unknown>): Record<string, unknown> {
+  if (table !== 'visits' || typeof row[SMALLINT_FLAG] !== 'number') return row
+  return { ...row, [SMALLINT_FLAG]: row[SMALLINT_FLAG] !== 0 }
+}
+
 export function createSupabaseRemote(client: SupabaseClient, opts: { pageSize?: number } = {}): Remote {
   const pageSize = opts.pageSize ?? 1000
 
   return {
-    put: (table, row) => call(() => client.from(table).upsert(row)),
-    patch: (table, id, fields) => call(() => client.from(table).update(fields).eq('id', id)),
+    put: (table, row) => call(() => client.from(table).upsert(toWire(table, row))),
+    patch: (table, id, fields) => call(() => client.from(table).update(toWire(table, fields)).eq('id', id)),
     remove: (table, id) => call(() => client.from(table).delete().eq('id', id)),
 
     // Supabase caps a response at 1000 rows, so page by id until a short page.
@@ -68,7 +87,7 @@ export function createSupabaseRemote(client: SupabaseClient, opts: { pageSize?: 
         const error = toRemoteError(res)
         if (error) return { rows: [], error }
         const page = (res.data ?? []) as Record<string, unknown>[]
-        rows.push(...page)
+        rows.push(...page.map((r) => fromWire(table, r)))
         if (page.length < pageSize) return { rows, error: null }
       }
     },

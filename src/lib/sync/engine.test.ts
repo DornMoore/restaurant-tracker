@@ -539,9 +539,11 @@ describe('sign-in errors and stopping mid-upload (final fix I1)', () => {
     expect(f.calls.filter((c) => c.op !== 'fetchAll')).toHaveLength(1)
   })
 
-  it('a 42501 on download also yields needs-signin', async () => {
+  it('a 42501 on download also yields needs-signin, with or without a 401 status', async () => {
     const f = fakeRemote()
     f.hooks.fail = (call) => (call.op === 'fetchAll' ? { message: 'denied', code: '42501', status: 401 } : undefined)
+    expect(await runSync(f.remote)).toBe('needs-signin')
+    f.hooks.fail = (call) => (call.op === 'fetchAll' ? { message: 'denied', code: '42501' } : undefined)
     expect(await runSync(f.remote)).toBe('needs-signin')
   })
 

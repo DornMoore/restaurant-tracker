@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import type { Session } from '@supabase/supabase-js'
-import { supabaseConnector } from '../lib/powersync/plugin'
+import { authReady, getCurrentSession, login, logout, onAuthChange } from '../lib/auth/authService'
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
@@ -12,24 +12,22 @@ export const useAuthStore = defineStore('auth', {
     userEmail: (state) => state.session?.user.email ?? null,
   },
   actions: {
-    /** Call once on app start (see App.vue) — wires up to connector events. */
+    /** Call once on app start (see App.vue) — wires up to auth events. */
     listen() {
-      this.session = supabaseConnector.currentSession
-      supabaseConnector.registerListener({
-        initialized: () => {
-          this.ready = true
-          this.session = supabaseConnector.currentSession
-        },
-        sessionStarted: (session) => {
-          this.session = session
-        },
+      this.session = getCurrentSession()
+      onAuthChange((session) => {
+        this.session = session
+      })
+      void authReady.then(() => {
+        this.ready = true
+        this.session = getCurrentSession()
       })
     },
     async login(email: string, password: string) {
-      await supabaseConnector.login(email, password)
+      await login(email, password)
     },
     async logout() {
-      await supabaseConnector.logout()
+      await logout()
       this.session = null
     },
   },

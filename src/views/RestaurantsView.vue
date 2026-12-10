@@ -5,8 +5,11 @@
 // ('want_to_try' | 'been_there'); this was a routing/UI merge, not a data
 // model change.
 import { computed, onMounted, ref } from 'vue'
-import { useQuery, usePowerSync } from '@powersync/vue'
 import { useRouter } from 'vue-router'
+import { db } from '../lib/data/db'
+import { createRestaurant } from '../lib/data/repo'
+import { buildListRows, buildTagLinks, type ListRow } from '../lib/data/listRows'
+import { useLive } from '../lib/data/useLive'
 import { getCurrentPosition, type Coordinates } from '../lib/geo/location'
 import { categoryLabel } from '../lib/mapbox/searchBox'
 import type { PickedRestaurant } from '../lib/logVisit'
@@ -14,7 +17,6 @@ import RestaurantCard from '../components/RestaurantCard.vue'
 import RestaurantMap from '../components/RestaurantMap.vue'
 import LogVisitPicker from '../components/LogVisitPicker.vue'
 
-const powerSync = usePowerSync()
 const router = useRouter()
 
 type ViewMode = 'list' | 'map'
@@ -25,41 +27,17 @@ type StatusFilter = 'all' | 'want_to_try' | 'been_there'
 // per PRD.md "Key flows" / "Browsing" — defaults to it rather than "All".
 const statusFilter = ref<StatusFilter>('been_there')
 
-type RestaurantRow = {
-  id: string
-  name: string
-  cuisine: string | null
-  price_tier: string | null
-  status: string
-  latitude: number | null
-  longitude: number | null
-  location_label: string | null
-  photo_url: string | null
-  description: string | null
-  avg_rating: number | null
-  last_visit_date: string | null
-  // Whether the most recent visit was flagged "wouldn't go back" — not
-  // whether ANY visit ever was. A good later visit un-flags the place; see
-  // PRD.md follow-up. Correlated subquery picks that one visit.
-  last_wouldnt_go_back: number | null
-  visit_count: number
-  // SQL-computed haversine distance from `here` (miles) — null until we
-  // know the user's location, and for restaurants with no coordinates.
-  // Computed in SQL rather than a JS Array.sort comparator: the local
-  // wa-sqlite build PowerSync ships DOES implement SQLite's optional math
-  // functions (sin/cos/sqrt/asin) — confirmed directly against the running
-  // app, not assumed. Postgres/PostGIS never enters into it either way:
-  // this query runs against the local PowerSync/SQLite replica, never
-  // against Postgres directly.
-  distance_miles: number | null
-}
+// last_wouldnt_go_back reflects the most recent visit only — not whether ANY
+// visit ever was. A good later visit un-flags the place; see PRD.md
+// follow-up. distance_miles is null until we know the user's location, and
+// for restaurants with no coordinates.
+type RestaurantRow = ListRow
 
 // --- Location (proactive, not behind a click) ---
 // Sort is no longer a manual "Nearest"/"Highest rated" choice — distance is
 // always the primary sort, with rating as a same-distance-bucket tiebreak.
-// If location is denied, `here` stays null and every row's distance_miles
-// comes back null from the query, degrading gracefully to rating-only order
-// (see the ORDER BY below).
+// The list is sorted by `buildListRows`. If location is unavailable, `here`
+// stays null and it falls back to rating-only order.
 const here = ref<Coordinates | null>(null)
 const locating = ref(true)
 const locationError = ref<string | null>(null)
@@ -74,46 +52,13 @@ onMounted(async () => {
   }
 })
 
-// Positional `?` params, repeated in the order they appear in the SQL text
-// below (lat is used three times, lng twice) — SQLite params are positional,
-// not named, so each occurrence needs its own array slot even though the
-// value repeats.
-const queryParams = computed(() => {
-  const lat = here.value?.latitude ?? null
-  const lng = here.value?.longitude ?? null
-  return [lat, lat, lat, lng, lng]
-})
+const allRestaurants = useLive(() => db.restaurants.toArray(), [])
+const allVisits = useLive(() => db.visits.toArray(), [])
+const allTagRecords = useLive(() => db.tags.toArray(), [])
 
-const { data: restaurants } = useQuery<RestaurantRow>(
-  `
-  SELECT * FROM (
-    SELECT r.id, r.name, r.cuisine, r.price_tier, r.status, r.latitude, r.longitude,
-           r.location_label, r.photo_url, r.description,
-           AVG(v.rating) as avg_rating,
-           MAX(v.visit_date) as last_visit_date,
-           COUNT(v.id) as visit_count,
-           (
-             SELECT v2.wouldnt_go_back FROM visits v2
-             WHERE v2.restaurant_id = r.id
-             ORDER BY v2.visit_date DESC, v2.created_at DESC
-             LIMIT 1
-           ) as last_wouldnt_go_back,
-           (2 * 3958.8 * asin(sqrt(
-             sin((r.latitude - ?) * 0.017453293 / 2) * sin((r.latitude - ?) * 0.017453293 / 2) +
-             cos(? * 0.017453293) * cos(r.latitude * 0.017453293) *
-             sin((r.longitude - ?) * 0.017453293 / 2) * sin((r.longitude - ?) * 0.017453293 / 2)
-           ))) as distance_miles
-    FROM restaurants r
-    LEFT JOIN visits v ON v.restaurant_id = r.id
-    GROUP BY r.id
-  )
-  ORDER BY
-    (ROUND(distance_miles / 0.5) * 0.5) IS NULL,
-    ROUND(distance_miles / 0.5) * 0.5 ASC,
-    avg_rating DESC
-  `,
-  queryParams,
-)
+// Computed so the order (distance bucket, then rating) re-sorts when `here`
+// resolves.
+const restaurants = computed<RestaurantRow[]>(() => buildListRows(allRestaurants.value, allVisits.value, here.value))
 
 const searchQuery = ref('')
 // Default hidden — see PRD.md follow-up ("most of the time, you're not
@@ -151,10 +96,7 @@ const priceTiers = computed(() => {
 // see schema.ts. Both link back to a restaurant_id one way or another, so
 // this reduces both paths to one restaurant_id -> tag-labels map, reused by
 // the tag filter here and by search-matches-tags below.
-const { data: tagLinks } = useQuery<{ label: string; restaurant_id: string | null; visit_restaurant_id: string | null }>(`
-  SELECT t.label, t.restaurant_id, v.restaurant_id as visit_restaurant_id
-  FROM tags t LEFT JOIN visits v ON v.id = t.visit_id
-`)
+const tagLinks = computed(() => buildTagLinks(allTagRecords.value, allVisits.value))
 
 const tagsByRestaurant = computed(() => {
   const map = new Map<string, Set<string>>()
@@ -201,7 +143,7 @@ const visible = computed(() => {
   return list
 })
 
-// RestaurantMap wants a plain boolean, not SQLite's 0/1/null.
+// RestaurantMap wants a plain boolean, not boolean | null.
 const mapPlaces = computed(() => visible.value.map((r) => ({ ...r, wouldntGoBack: !!r.last_wouldnt_go_back })))
 
 // --- Add a restaurant ---
@@ -230,30 +172,28 @@ async function onPick(p: PickedRestaurant) {
   // creates a genuine duplicate row instead of just pulling up the
   // existing one.
   if (p.kind === 'new') {
-    const dupes = await powerSync.value.getAll<{ id: string }>(`SELECT id FROM restaurants WHERE mapbox_id = ? LIMIT 1`, [
-      p.place.mapboxId,
-    ])
-    if (dupes.length) {
-      router.push({ name: 'restaurant-detail', params: { id: dupes[0].id } })
+    const dupe = await db.restaurants.where('mapbox_id').equals(p.place.mapboxId).first()
+    if (dupe) {
+      router.push({ name: 'restaurant-detail', params: { id: dupe.id } })
       return
     }
   }
 
-  const id = crypto.randomUUID()
-  const now = new Date().toISOString()
+  // Awaited so the detail page's live query is guaranteed to find the row.
+  let id: string
   if (p.kind === 'new') {
-    const cuisine = categoryLabel(p.place.category)
-    powerSync.value.execute(
-      `INSERT INTO restaurants
-         (id, name, cuisine, status, latitude, longitude, location_label, mapbox_id, website, phone, created_at, updated_at)
-       VALUES (?, ?, ?, 'want_to_try', ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, p.place.name, cuisine, p.place.latitude, p.place.longitude, p.place.fullAddress, p.place.mapboxId, p.place.website, p.place.phone, now, now],
-    )
+    id = await createRestaurant({
+      name: p.place.name,
+      cuisine: categoryLabel(p.place.category) ?? null,
+      latitude: p.place.latitude ?? null,
+      longitude: p.place.longitude ?? null,
+      location_label: p.place.fullAddress ?? null,
+      mapbox_id: p.place.mapboxId,
+      website: p.place.website ?? null,
+      phone: p.place.phone ?? null,
+    })
   } else {
-    powerSync.value.execute(
-      `INSERT INTO restaurants (id, name, status, created_at, updated_at) VALUES (?, ?, 'want_to_try', ?, ?)`,
-      [id, p.name, now, now],
-    )
+    id = await createRestaurant({ name: p.name })
   }
   // ?new=1 tells the detail page to open straight into edit mode instead
   // of view mode — see RestaurantDetailView.vue's auto-edit watcher.

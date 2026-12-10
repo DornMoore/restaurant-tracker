@@ -5,7 +5,8 @@
 // the restaurant first. See PRD.md follow-up: "just be able to do it from
 // the new visit option."
 import { onBeforeUnmount, ref } from 'vue'
-import { usePowerSync } from '@powersync/vue'
+import { db } from '../lib/data/db'
+import { searchExistingRestaurants } from '../lib/data/listRows'
 import { newSessionToken, retrievePlace, suggestPlaces, type PlaceSuggestion } from '../lib/mapbox/searchBox'
 import type { PickedRestaurant } from '../lib/logVisit'
 
@@ -14,8 +15,6 @@ type ExistingMatch = { id: string; name: string; status: string; last_visit_date
 const props = withDefaults(defineProps<{ placeholder?: string }>(), { placeholder: 'Restaurant name…' })
 
 const emit = defineEmits<{ pick: [PickedRestaurant] }>()
-
-const powerSync = usePowerSync()
 
 const query = ref('')
 const existingMatches = ref<ExistingMatch[]>([])
@@ -38,16 +37,9 @@ function onInput() {
   debounceHandle = setTimeout(async () => {
     const [existing, remote] = await Promise.allSettled([
       // Most-recently-visited match first; never-visited (or want-to-try)
-      // matches sort after via SQLite's NULLS-are-smallest ordering.
-      powerSync.value.getAll<ExistingMatch>(
-        `SELECT r.id, r.name, r.status, MAX(v.visit_date) as last_visit_date
-         FROM restaurants r
-         LEFT JOIN visits v ON v.restaurant_id = r.id
-         WHERE r.name LIKE ?
-         GROUP BY r.id
-         ORDER BY last_visit_date DESC
-         LIMIT 5`,
-        [`%${q}%`],
+      // matches sort after.
+      Promise.all([db.restaurants.toArray(), db.visits.toArray()]).then(([rs, vs]) =>
+        searchExistingRestaurants(rs, vs, q),
       ),
       suggestPlaces(q, sessionToken),
     ])

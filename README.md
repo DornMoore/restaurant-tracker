@@ -3,28 +3,26 @@
 A private restaurant log for Dorn and Sara. See [`PRD.md`](./PRD.md) for the
 full product spec and the reasoning behind the architecture below.
 
-**Stack:** Vue 3 + Vite + TypeScript, Tailwind CSS, [PowerSync](https://powersync.com)
-(local-first sync engine) + [Supabase](https://supabase.com) (Postgres +
-Auth), [Mapbox](https://mapbox.com) (restaurant search + map display),
+**Stack:** Vue 3 + Vite + TypeScript, Tailwind CSS, a local
+IndexedDB store ([Dexie](https://dexie.org)) with a built-in sync engine +
+[Supabase](https://supabase.com) (Postgres + Auth), [Mapbox](https://mapbox.com) (restaurant search + map display),
 packaged as an installable PWA so it works on the phone and on a Windows
 browser from one codebase.
 
 ## Setup
 
-This app needs three accounts to run against real data: **Supabase** (the
-source of truth), **PowerSync** (the sync engine that bridges it to the
-local SQLite store on-device), and **Mapbox** (restaurant lookup + map).
-Supabase and PowerSync are free at this scale; Mapbox uses whatever
-plan/license you already have.
+This app needs two accounts to run against real data: **Supabase** (the
+source of truth, synced to the on-device store by the app itself) and
+**Mapbox** (restaurant lookup + map). Supabase is free at this scale; Mapbox
+uses whatever plan/license you already have.
 
 ### 1. Supabase project
 
 1. Create a project at [supabase.com](https://supabase.com/dashboard). Save
-   the database password — you'll need it for PowerSync's connection string.
+   the database password.
 2. In the SQL Editor, run [`supabase/migrations/0001_init.sql`](./supabase/migrations/0001_init.sql).
    This creates the `restaurants`, `visits`, and `tags` tables, enables RLS
-   (open to any authenticated user — see `PRD.md` "Who uses it"), and sets
-   up the `powersync` publication PowerSync reads from.
+   (open to any authenticated user — see `PRD.md` "Who uses it").
 3. Under **Authentication → Providers → Email**, turn off "Confirm email" —
    there's no email-verification flow needed for two known users.
 4. Under **Authentication → Users**, manually create one account each for
@@ -33,31 +31,7 @@ plan/license you already have.
 5. Under **Project Settings → API**, note the **Project URL** and **anon
    public key** — you'll need both for `.env.local`.
 
-### 2. PowerSync instance
-
-1. Sign up at [powersync.com](https://powersync.com) and create a new
-   instance.
-2. Under **DB Connections**, add a connection using the Supabase Postgres
-   connection string (**Project Settings → Database → Connection string →
-   URI**, with "Display connection pooler" unchecked — the hostname should
-   look like `db.<project-ref>.supabase.co`, not a pooler host). Use the
-   database password from step 1.
-3. Under **Client Auth**, check **"Use Supabase"**. Leave every other field
-   on that screen empty (JWKS, JWT secret, JWKS URI, audience, HS256) — your
-   project uses Supabase's newer asymmetric signing keys, so checking that
-   one box makes PowerSync auto-discover the right keys via JWKS. Manually
-   filling in the legacy fields is only for older Supabase projects that use
-   a shared JWT secret, and will misconfigure things if your project isn't
-   one of those.
-4. Open the **Sync Streams** editor (this is what PowerSync instances open
-   to by default now — an older "Sync Rules" bucket-based system still
-   exists but isn't what needs configuring). Replace the placeholder
-   `mytable`/`mycolumn` template entirely with the contents of
-   [`powersync/sync-streams.yaml`](./powersync/sync-streams.yaml),
-   **Validate**, then **Deploy**.
-5. Note the instance's sync URL (General tab) for `.env.local`.
-
-### 3. Mapbox
+### 2. Mapbox
 
 1. In your [Mapbox account](https://account.mapbox.com/), create a token (or
    reuse one from your existing plan) and enable the **Search Box API**
@@ -72,22 +46,21 @@ plan/license you already have.
    charges. At two-person usage this stays well within a free/low tier
    regardless.
 
-### 4. Local environment
+### 3. Local environment
 
 ```bash
 cp .env.example .env.local
 ```
 
-Fill in the four values from above:
+Fill in the three values from above:
 
 ```
 VITE_SUPABASE_URL=https://<project-ref>.supabase.co
 VITE_SUPABASE_ANON_KEY=<anon-public-key>
-VITE_POWERSYNC_URL=https://<instance>.powersync.journeyapps.com
 VITE_MAPBOX_TOKEN=pk.<your-mapbox-token>
 ```
 
-### 5. Run it
+### 4. Run it
 
 ```bash
 npm install
@@ -96,8 +69,9 @@ npm run dev
 
 Open the printed local URL, sign in with one of the two Supabase accounts,
 and start logging restaurants. The app works fully offline once loaded —
-writes go straight to the local SQLite store and sync to Supabase whenever
-a connection is available (see `PRD.md` "Platform and architecture").
+writes go straight to the local store and sync to Supabase whenever a
+connection is available (see "How sync works" below and `PRD.md`
+"Platform and architecture").
 
 To install on a phone: open the dev/deployed URL in the browser, then use
 "Add to Home Screen" (iOS Safari) or the install prompt (Android Chrome).
@@ -115,19 +89,31 @@ src/
                          RestaurantDetailView, LoginView
   lib/logVisit.ts        Shared PickedRestaurant type for the log-visit flow
   stores/auth.ts         Pinia store wrapping the Supabase session
-  lib/powersync/
-    schema.ts            Local SQLite schema (mirrors the Postgres tables)
-    SupabaseConnector.ts Bridges PowerSync's CRUD queue to Supabase
-    plugin.ts             Wires up the PowerSyncDatabase + Vue plugin
+  lib/data/              Local IndexedDB store (Dexie): record types and queries
+  lib/sync/              Sync engine: upload queue, download, stuck-changes handling
   lib/geo/location.ts    Device GPS, distance math, Maps hand-off links
   lib/mapbox/searchBox.ts Mapbox Search Box API client (suggest/retrieve)
 supabase/migrations/     Postgres schema (source of truth)
-powersync/sync-streams.yaml What data syncs to the client
 ```
 
-`schema.ts`, the `supabase/migrations/*.sql` files, and `sync-streams.yaml`
-all describe the same tables from different angles — keep them in sync when
-the data model changes.
+`src/lib/data/types.ts` and the `supabase/migrations/*.sql` files describe
+the same tables from different angles — keep them in sync when the data
+model changes.
+
+## How sync works
+
+- The app reads and writes a local IndexedDB store (via Dexie), so it works
+  offline. Every change is also queued for upload.
+- Whenever you are signed in and online, the sync step uploads the queued
+  changes to Supabase and then re-downloads the four tables (restaurants,
+  visits, tags, review links). It runs on start, when the connection
+  returns, when the tab is shown, after edits, and every minute.
+- Edits are field-level, and the last upload wins.
+- Changes Supabase rejects are kept, not dropped, and appear under
+  "N couldn't be saved" with Retry and Discard actions.
+- Photos need a connection to upload.
+- The `powersync` publication and replica identity created by migration
+  0001 are no longer used by the app. They are harmless and can stay.
 
 ## Known gaps (fine for now, worth knowing about)
 

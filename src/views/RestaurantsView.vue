@@ -36,9 +36,8 @@ type RestaurantRow = ListRow
 // --- Location (proactive, not behind a click) ---
 // Sort is no longer a manual "Nearest"/"Highest rated" choice — distance is
 // always the primary sort, with rating as a same-distance-bucket tiebreak.
-// If location is denied, `here` stays null and every row's distance_miles
-// comes back null from the query, degrading gracefully to rating-only order
-// (see the ORDER BY below).
+// The list is sorted by `buildListRows`. If location is unavailable, `here`
+// stays null and it falls back to rating-only order.
 const here = ref<Coordinates | null>(null)
 const locating = ref(true)
 const locationError = ref<string | null>(null)

@@ -42,7 +42,7 @@ onMounted(() => {
   // Construct the map synchronously, before any await — reading
   // containerRef.value after an await (inside the same onMounted) risked
   // it going stale if anything else re-rendered in that gap (this app has
-  // PowerSync's watched queries firing often). Build first with whatever
+  // live local-store queries re-rendering often). Build first with whatever
   // we know synchronously; try to locate the user afterward, operating on
   // the already-built `map` variable rather than the template ref again.
   mapboxgl.accessToken = import.meta.env.VITE_MAPBOX_TOKEN

@@ -1,5 +1,4 @@
-// Local record shapes. Mirror the Postgres columns in supabase/migrations/
-// (and the legacy PowerSync schema in src/lib/powersync/schema.ts).
+// Local record shapes. Mirror the Postgres columns in supabase/migrations/.
 
 export type TableName = 'restaurants' | 'visits' | 'tags' | 'review_links'
 

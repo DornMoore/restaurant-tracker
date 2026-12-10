@@ -10,8 +10,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@powersync/vue": "^0.6.0",
-    "@powersync/web": "^2.1.1",
     "@supabase/supabase-js": "^2.112.2",
     "dexie": "^4.4.7",
     "mapbox-gl": "^3.28.1",

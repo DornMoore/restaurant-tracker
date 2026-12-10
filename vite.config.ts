@@ -39,15 +39,11 @@ export default defineConfig({
       },
       workbox: {
         // App shell + static assets only — restaurant/visit data lives in
-        // PowerSync's local SQLite store, not the service worker cache.
+        // the IndexedDB local store, not the service worker cache.
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
       },
     }),
   ],
-  optimizeDeps: {
-    // PowerSync's web SDK ships a WASM SQLite build that Vite shouldn't pre-bundle.
-    exclude: ['@powersync/web'],
-  },
   test: {
     environment: 'node',
     setupFiles: ['fake-indexeddb/auto'],
